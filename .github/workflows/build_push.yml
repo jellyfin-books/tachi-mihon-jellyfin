@@ -1,0 +1,244 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+      - main
+    paths:
+      - '**'
+      - '!**.md'
+      - '!.github/**'
+      - '.github/scripts/**'
+      - '.github/workflows/build_push.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  CI_CHUNK_SIZE: 65
+  IS_PR_CHECK: false
+
+jobs:
+  prepare:
+    name: Prepare job
+    runs-on: ubuntu-24.04
+    outputs:
+      latestCommitMessage: ${{ steps.set-env.outputs.LATEST_COMMIT_MESSAGE }}
+      matrix: ${{ steps.generate-matrices.outputs.matrix }}
+      delete: ${{ steps.generate-matrices.outputs.delete }}
+    steps:
+      - name: Checkout source branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set env
+        id: set-env
+        run: |
+          echo "LATEST_COMMIT_MESSAGE<<{delimiter}" >> "$GITHUB_OUTPUT"
+          git log -1 --pretty=%B >> "$GITHUB_OUTPUT"
+          echo "{delimiter}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          java-version: 17
+          distribution: temurin
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: true
+
+      - name: Generate build matrix
+        id: generate-matrices
+        run: |
+          python ./.github/scripts/generate-build-matrices.py HEAD Release
+
+  build:
+    name: Build extension
+    needs: prepare
+    runs-on: ubuntu-24.04
+    if: ${{ toJson(fromJson(needs.prepare.outputs.matrix).chunk) != '[]' }}
+    strategy:
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout source branch
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          java-version: 17
+          distribution: temurin
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x gradlew
+
+      - name: Prepare signing key
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          ALIAS: ${{ secrets.ALIAS }}
+        run: |
+          set -euo pipefail
+
+          missing=0
+          for name in SIGNING_KEY KEY_STORE_PASSWORD KEY_PASSWORD ALIAS; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error title=Missing GitHub secret::$name is not set. Add it in repository Settings > Secrets and variables > Actions."
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+          printf '%s' "$SIGNING_KEY" | base64 --decode > signingkey.jks
+          if [ ! -s signingkey.jks ]; then
+            echo "::error title=Invalid signing key::SIGNING_KEY decoded to an empty file. Recreate it from signingkey.jks and update the repository secret."
+            exit 1
+          fi
+
+          keytool -list -v -keystore signingkey.jks -storepass "$KEY_STORE_PASSWORD" -alias "$ALIAS"
+
+      - name: Build extension
+        env:
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          ./gradlew $(echo '${{ toJson(matrix.chunk.modules) }}' | jq -r 'join(" ")')
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: tachi-mihon-jellyfin-apk
+          path: '**/*.apk'
+          retention-days: 1
+
+      - name: Clean up signing key
+        if: always()
+        run: rm -f signingkey.jks
+
+  publish:
+    name: Publish extension repo
+    needs: [prepare, build]
+    if: ${{ github.event_name == 'workflow_dispatch' || github.ref_name == 'master' || github.ref_name == 'main' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          path: ~/apk-artifacts
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: 17
+          distribution: temurin
+
+      - name: Checkout source branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          path: source
+
+      - name: Create repo artifacts
+        run: |
+          cd source
+          python ./.github/scripts/move-built-apks.py
+          INSPECTOR_LINK="$(curl -s "https://api.github.com/repos/keiyoushi/extensions-inspector/releases/latest" | jq -r '.assets[0].browser_download_url')"
+          curl -L "$INSPECTOR_LINK" -o ./Inspector.jar
+          java -jar ./Inspector.jar "repo/apk" "output.json" "tmp"
+          python ./.github/scripts/create-repo.py
+
+      - name: Prepare repo branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          REPO_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          if git ls-remote --exit-code --heads "$REPO_URL" repo > /dev/null 2>&1; then
+            git clone --depth 1 --branch repo "$REPO_URL" repo_branch
+          else
+            mkdir repo_branch
+            cd repo_branch
+            git init
+            git checkout -b repo
+            git remote add origin "$REPO_URL"
+            mkdir -p apk icon
+            printf '[]\n' > index.json
+            printf '[]\n' > index.min.json
+            printf '{}\n' > repo.json
+            printf '<!DOCTYPE html><html><body><pre></pre></body></html>\n' > index.html
+          fi
+
+      - name: Merge repo artifacts
+        run: |
+          cd repo_branch
+          python ../source/.github/scripts/merge-repo.py '${{ needs.prepare.outputs.delete }}' 'source/repo'
+
+      - name: Deploy repo branch
+        run: |
+          cd repo_branch
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -f apk icon index.html index.json index.min.json badge-version.json repo.json
+          git commit -m "${{ needs.prepare.outputs.latestCommitMessage }}" || echo "No repo changes to publish"
+          git push origin repo
+
+      - name: Find release APK
+        id: release_apk
+        run: |
+          APK_PATH=$(find repo_branch/apk -name "tachiyomi-all.jellyfinbooks-*.apk" -type f | sort -V | tail -n 1)
+
+          if [ -z "$APK_PATH" ]; then
+            echo "No tachi-mihon-jellyfin APK found in repo_branch/apk"
+            find repo_branch -maxdepth 3 -type f
+            exit 1
+          fi
+
+          APK_FILENAME=$(basename "$APK_PATH")
+          VERSION=$(echo "$APK_FILENAME" | grep -oP 'v\d+\.\d+\.\d+')
+
+          if [ -z "$VERSION" ]; then
+            echo "Could not determine version from filename: $APK_FILENAME"
+            exit 1
+          fi
+
+          echo "apk_path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub release if new
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          VERSION="${{ steps.release_apk.outputs.version }}"
+          APK_PATH="${{ steps.release_apk.outputs.apk_path }}"
+
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            echo "::notice title=Release already exists::Release $VERSION already exists, so it will not be modified. The APK remains available as this workflow run's artifact."
+            exit 0
+          fi
+
+          gh release create "$VERSION" "$APK_PATH" \
+            --target repo \
+            --title "tachi-mihon-jellyfin $VERSION" \
+            --notes "tachi-mihon-jellyfin APK release. Install this APK in Mihon or add the custom extension repository URL from the README."
+
+      - name: Purge cached repo files on jsDelivr
+        run: |
+          curl "https://purge.jsdelivr.net/gh/${{ github.repository }}@repo/index.min.json"
+          curl "https://purge.jsdelivr.net/gh/${{ github.repository }}@repo/repo.json"
