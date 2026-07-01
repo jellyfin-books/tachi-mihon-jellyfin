@@ -118,7 +118,7 @@ jobs:
           ./gradlew $(echo '${{ toJson(matrix.chunk.modules) }}' | jq -r 'join(" ")')
 
       - name: Upload APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tachi-mihon-jellyfin-apk
           path: '**/*.apk'
