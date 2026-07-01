@@ -1,0 +1,31 @@
+[
+  {
+    "name": "Tachiyomi: Jellyfin Books",
+    "pkg": "eu.kanade.tachiyomi.extension.all.jellyfinbooks",
+    "apk": "tachiyomi-all.jellyfinbooks-v1.4.1.apk",
+    "lang": "all",
+    "code": 1,
+    "version": "1.4.1",
+    "nsfw": 0,
+    "sources": [
+      {
+        "name": "Jellyfin Books",
+        "lang": "all",
+        "id": "3248470476036207978",
+        "baseUrl": ""
+      },
+      {
+        "name": "Jellyfin Books 2",
+        "lang": "all",
+        "id": "7604462436830760610",
+        "baseUrl": ""
+      },
+      {
+        "name": "Jellyfin Books 3",
+        "lang": "all",
+        "id": "7834260704542741138",
+        "baseUrl": ""
+      }
+    ]
+  }
+]

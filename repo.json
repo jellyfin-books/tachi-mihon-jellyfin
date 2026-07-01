@@ -1,0 +1,8 @@
+{
+  "meta": {
+    "name": "Jellyfin Books Extension Repo",
+    "shortName": "Jellyfin Books",
+    "website": "https://github.com/jellyfin-books/tachi-mihon-jellyfin",
+    "signingKeyFingerprint": "7eb22b82292d006b9c2186affdc9c021abed79960de5def90801d753902f0d97"
+  }
+}
